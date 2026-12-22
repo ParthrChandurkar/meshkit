@@ -1,6 +1,7 @@
 package kubernetes
 
 import (
+	"crypto/sha256"
 	"fmt"
 	"net/http"
 	"os"
@@ -188,8 +189,9 @@ type ApplyHelmChartConfig struct {
 	// DryRun will skip actual run, useful for testing
 	DryRun bool
 
-	// DownloadLocation defines the location where the user wants to download the helm charts
-	// If this is not provided, the helm chart is downloaded to the "/tmp" folder
+	// DownloadLocation defines the directory where remote Helm charts are cached.
+	// The default is the operating system's temporary directory. Each chart URL
+	// has its own cache entry, even if several URLs use the same filename.
 	DownloadLocation string
 }
 
@@ -379,28 +381,42 @@ func getHelmChartURL(cfg ApplyHelmChartConfig) (string, error) {
 // fetchHelmChart downloads the charts from the given url and returns
 // the location of the downloaded chart
 //
-// if the chart is already present in the download location
-// then the download is skipped
+// If a completed download from the same URL is already cached, the download is skipped.
 func fetchHelmChart(chartURL, downloadPath string) (string, error) {
-	filename := filepath.Base(chartURL)
-
-	// This allows the caller of the function to use the perfered location to download the helm chart, e.g. "~/.meshery/manifests"
 	if downloadPath == "" {
-		downloadPath = filepath.Join(downloadLocation, filename)
-	} else {
-		downloadPath = filepath.Join(downloadPath, filename)
+		downloadPath = downloadLocation
+	}
+	// Use the full URL, including its query, so repositories with identical
+	// chart filenames have independent, filesystem-safe cache entries.
+	filename := fmt.Sprintf("meshkit-helm-%x.tgz", sha256.Sum256([]byte(chartURL)))
+	cachePath := filepath.Join(downloadPath, filename)
+
+	if info, err := os.Stat(cachePath); err == nil && info.Mode().IsRegular() {
+		return cachePath, nil
 	}
 
-	// Skip the download if chart already exists
-	if _, err := os.Stat(downloadPath); err == nil {
-		return downloadPath, nil
+	// Download to a temporary file in the same directory so readers cannot
+	// observe a partial chart and a failed download will not poison the cache.
+	tmp, err := os.CreateTemp(downloadPath, ".meshkit-helm-*.tmp")
+	if err != nil {
+		return "", ErrApplyHelmChart(err)
 	}
-
-	if err := utils.DownloadFile(downloadPath, chartURL); err != nil {
+	defer func() { _ = os.Remove(tmp.Name()) }()
+	if err := tmp.Close(); err != nil {
+		return "", ErrApplyHelmChart(err)
+	}
+	if err := utils.DownloadFile(tmp.Name(), chartURL); err != nil {
+		return "", ErrApplyHelmChart(err)
+	}
+	if err := os.Rename(tmp.Name(), cachePath); err != nil {
+		// Another download of the same URL may already have published the file.
+		if info, statErr := os.Stat(cachePath); statErr == nil && info.Mode().IsRegular() {
+			return cachePath, nil
+		}
 		return "", ErrApplyHelmChart(err)
 	}
 
-	return downloadPath, nil
+	return cachePath, nil
 }
 
 // checkIfInstallable validates if a chart can be installed

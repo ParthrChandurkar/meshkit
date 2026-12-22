@@ -10,11 +10,14 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"helm.sh/helm/v3/pkg/action"
 	"helm.sh/helm/v3/pkg/chart"
+	"helm.sh/helm/v3/pkg/chart/loader"
 	"helm.sh/helm/v3/pkg/chartutil"
 	"helm.sh/helm/v3/pkg/kube"
 	kubefake "helm.sh/helm/v3/pkg/kube/fake"
@@ -124,6 +127,126 @@ func createTestChartArchive(t *testing.T, chartName, version string) []byte {
 	}
 
 	return buf.Bytes()
+}
+
+func TestFetchHelmChartCachesBySourceURL(t *testing.T) {
+	chartA := createTestChartArchive(t, "repository-a", "1.0.0")
+	chartB := createTestChartArchive(t, "repository-b", "1.0.0")
+	chartQuery := createTestChartArchive(t, "query-variant", "1.0.0")
+	var requestsA, requestsB atomic.Int32
+	serverA := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requestsA.Add(1)
+		if r.URL.Query().Get("variant") == "different" {
+			_, _ = w.Write(chartQuery)
+			return
+		}
+		_, _ = w.Write(chartA)
+	}))
+	t.Cleanup(serverA.Close)
+	serverB := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requestsB.Add(1)
+		_, _ = w.Write(chartB)
+	}))
+	t.Cleanup(serverB.Close)
+
+	cacheDir := t.TempDir()
+	urlA := serverA.URL + "/demo-1.0.0.tgz"
+	urlB := serverB.URL + "/demo-1.0.0.tgz"
+	paths := make(map[string]string)
+	for _, source := range []struct {
+		url  string
+		name string
+	}{
+		{urlA, "repository-a"},
+		{urlB, "repository-b"},
+		{urlA + "?variant=different", "query-variant"},
+	} {
+		path, err := fetchHelmChart(source.url, cacheDir)
+		if err != nil {
+			t.Fatalf("fetchHelmChart(%q): %v", source.url, err)
+		}
+		if previous, exists := paths[path]; exists {
+			t.Fatalf("URLs %q and %q share cached path %q", previous, source.url, path)
+		}
+		paths[path] = source.url
+		loaded, err := loader.Load(path)
+		if err != nil {
+			t.Fatalf("loading chart from %q: %v", source.url, err)
+		}
+		if loaded.Name() != source.name {
+			t.Fatalf("chart from %q = %q, want %q", source.url, loaded.Name(), source.name)
+		}
+	}
+	for expectedPath, sourceURL := range paths {
+		path, err := fetchHelmChart(sourceURL, cacheDir)
+		if err != nil || path != expectedPath {
+			t.Fatalf("cached chart from %q = %q, %v; want %q", sourceURL, path, err, expectedPath)
+		}
+	}
+	if requestsA.Load() != 2 || requestsB.Load() != 1 {
+		t.Fatalf("HTTP requests to A = %d, B = %d; want 2 and 1", requestsA.Load(), requestsB.Load())
+	}
+}
+
+func TestFetchHelmChartIgnoresLegacyFilenameCache(t *testing.T) {
+	cacheDir := t.TempDir()
+	legacyPath := filepath.Join(cacheDir, "demo-1.0.0.tgz")
+	if err := os.WriteFile(legacyPath, createTestChartArchive(t, "old-chart", "1.0.0"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	chartData := createTestChartArchive(t, "requested-chart", "1.0.0")
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write(chartData)
+	}))
+	t.Cleanup(server.Close)
+	path, err := fetchHelmChart(server.URL+"/demo-1.0.0.tgz", cacheDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := loader.Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if path == legacyPath || loaded.Name() != "requested-chart" {
+		t.Fatalf("loaded chart %q from %q instead of the requested URL", loaded.Name(), path)
+	}
+}
+
+func TestFetchHelmChartRetriesIncompleteDownload(t *testing.T) {
+	chartData := createTestChartArchive(t, "complete-chart", "1.0.0")
+	var requests atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if requests.Add(1) == 1 {
+			w.Header().Set("Content-Length", fmt.Sprint(len(chartData)))
+			_, _ = w.Write(chartData[:len(chartData)/2])
+			return
+		}
+		_, _ = w.Write(chartData)
+	}))
+	t.Cleanup(server.Close)
+	cacheDir := t.TempDir()
+	chartURL := server.URL + "/demo-1.0.0.tgz"
+	if _, err := fetchHelmChart(chartURL, cacheDir); err == nil {
+		t.Fatal("incomplete download succeeded")
+	}
+	entries, err := os.ReadDir(cacheDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 0 {
+		t.Fatalf("incomplete download left %d cache entries", len(entries))
+	}
+	path, err := fetchHelmChart(chartURL, cacheDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := loader.Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if loaded.Name() != "complete-chart" || requests.Load() != 2 {
+		t.Fatalf("loaded %q after %d requests; want complete-chart after 2 requests", loaded.Name(), requests.Load())
+	}
 }
 
 func TestSetKubeClientNamespace(t *testing.T) {
